@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Waveshare High-Precision AD/DA board (ADS1256 + DAC8532) on a Raspberry Pi.
+ *
+ *   ADS1256 CS    GPIO22   (spi0 cs0, GPIO chip select)
+ *   DAC8532 CS    GPIO23   (spi0 cs1, stays a spidev: /dev/spidev0.1)
+ *   ADS1256 DRDY  GPIO17   (falling edge interrupt)
+ *   ADS1256 RESET GPIO18   (active low)
+ *
+ * The native CE0/CE1 pins (GPIO8/GPIO7) are released.
+ *
+ * Build:  dtc -@ -I dts -O dtb -o ads1256-waveshare.dtbo ads1256-waveshare.dts
+ * Use:    dtoverlay=ads1256-waveshare          in config.txt
+ * Params: speed=<Hz>       SPI clock, max 1920000 (fCLKIN / 4)
+ *         drdy_pin=<gpio>  DRDY line (default 17)
+ *         reset_pin=<gpio> RESET line (default 18)
+ *         buffer           enable the ADS1256 input buffer (BUFEN)
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&spi0>;
+		__overlay__ {
+			status = "okay";
+			cs-gpios = <&gpio 22 1>, <&gpio 23 1>;
+		};
+	};
+
+	fragment@1 {
+		target = <&spi0_cs_pins>;
+		__overlay__ {
+			brcm,pins = <22 23>;
+			brcm,function = <1>;	/* output */
+		};
+	};
+
+	fragment@2 {
+		target = <&spidev0>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@3 {
+		target = <&gpio>;
+		__overlay__ {
+			ads1256_pins: ads1256_pins {
+				brcm,pins = <17 18>;
+				brcm,function = <0 1>;	/* in, out */
+				brcm,pull = <2 0>;	/* up, none */
+			};
+		};
+	};
+
+	fragment@4 {
+		target = <&spi0>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ads1256: adc@0 {
+				compatible = "ti,ads1256";
+				reg = <0>;
+				spi-max-frequency = <1920000>;
+				spi-cpha;
+				pinctrl-names = "default";
+				pinctrl-0 = <&ads1256_pins>;
+				interrupt-parent = <&gpio>;
+				interrupts = <17 2>;	/* IRQ_TYPE_EDGE_FALLING */
+				reset-gpios = <&gpio 18 1>;	/* GPIO_ACTIVE_LOW */
+				status = "okay";
+			};
+		};
+	};
+
+	__overrides__ {
+		speed = <&ads1256>, "spi-max-frequency:0";
+		drdy_pin = <&ads1256>, "interrupts:0",
+			   <&ads1256_pins>, "brcm,pins:0";
+		reset_pin = <&ads1256>, "reset-gpios:4",
+			    <&ads1256_pins>, "brcm,pins:4";
+		buffer = <&ads1256>, "ti,input-buffer?";
+	};
+};
