@@ -1,30 +1,42 @@
-# Out-of-tree build of the ADS1255/ADS1256 IIO driver.
+# SPDX-License-Identifier: GPL-2.0-only
+# Out-of-tree build of every kernel driver in this repository and their overlays.
 #
-#   make                                  # for the running kernel
-#   make KERNEL_SRC=/path/to/linux        # cross: add ARCH=arm64 CROSS_COMPILE=...
-#   make dtbo                             # build the Waveshare overlay
+#   make                                  # modules for the running kernel (on the Pi)
+#   make KDIR=/path/to/linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+#   make dtbo                             # all device tree overlays
+#   sudo make install                     # modules + overlays, then: sudo depmod -a
 #
-# KERNEL_SRC is what Yocto's module.bbclass passes.
+# Yocto's module.bbclass passes KERNEL_SRC and calls "modules" and "modules_install".
+# Each driver directory also builds alone: make -C ti-ads1262
 
 KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
-SRC := $(shell pwd)
-DTC ?= dtc
+KDIR ?= $(KERNEL_SRC)
+OVERLAY_DIR ?= $(firstword $(wildcard /boot/firmware/overlays /boot/overlays))
+
+DTBOS := ads1256/ads1256-waveshare.dtbo ti-ads1262/ads1263-waveshare.dtbo
 
 all: modules
 
 modules:
-	$(MAKE) -C $(KERNEL_SRC) M=$(SRC) modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 modules_install:
-	$(MAKE) -C $(KERNEL_SRC) M=$(SRC) modules_install
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install
 
-dtbo: overlays/ads1256-waveshare.dtbo
+dtbo: $(DTBOS)
 
-overlays/%.dtbo: overlays/%.dts
-	$(DTC) -@ -I dts -O dtb -Wno-unit_address_vs_reg -o $@ $<
+ads1256/ads1256-waveshare.dtbo: ads1256/ads1256-waveshare-overlay.dts
+	$(MAKE) -C ads1256 dtbo
+
+ti-ads1262/ads1263-waveshare.dtbo: ti-ads1262/ads1263-waveshare-overlay.dts
+	$(MAKE) -C ti-ads1262 ads1263-waveshare.dtbo
+
+install: modules_install dtbo
+	@test -n "$(OVERLAY_DIR)" || { echo "no overlay directory, set OVERLAY_DIR"; exit 1; }
+	install -m 0644 $(DTBOS) $(OVERLAY_DIR)/
 
 clean:
-	$(MAKE) -C $(KERNEL_SRC) M=$(SRC) clean
-	rm -f overlays/*.dtbo
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+	rm -f $(DTBOS)
 
-.PHONY: all modules modules_install dtbo clean
+.PHONY: all modules modules_install dtbo install clean
