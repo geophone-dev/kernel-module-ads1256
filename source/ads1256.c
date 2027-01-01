@@ -191,6 +191,23 @@ static int ads1256_cmd(struct ads1256_state *st, u8 cmd, unsigned int delay_us)
 	return spi_sync_transfer(st->spi, &xfer, 1);
 }
 
+/*
+ * Clocking data while CS is low interrupts standby, and it is not known
+ * whether the first byte is then decoded. So every access that may start
+ * from standby begins with WAKEUP, which is harmless when already awake.
+ */
+static int ads1256_wake(struct ads1256_state *st)
+{
+	return ads1256_cmd(st, ADS1256_CMD_WAKEUP, ADS1256_T11_SYNC_US);
+}
+
+/* Stop converting so DRDY stays quiet: WAKEUP, then STANDBY. */
+static int ads1256_standby(struct ads1256_state *st)
+{
+	return ads1256_wake(st) ?:
+	       ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+}
+
 static int ads1256_write_reg(struct ads1256_state *st, u8 reg, u8 val)
 {
 	struct spi_transfer xfer = {
@@ -393,7 +410,7 @@ static int ads1256_self_calibrate(struct ads1256_state *st)
 	if (ret)
 		dev_warn(&st->spi->dev, "self calibration timed out\n");
 
-	return ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US) ?: ret;
+	return ads1256_standby(st) ?: ret;
 }
 
 static int ads1256_write_config(struct ads1256_state *st)
@@ -404,6 +421,9 @@ static int ads1256_write_config(struct ads1256_state *st)
 		   FIELD_PREP(ADS1256_ADCON_PGA, st->pga);
 	int ret;
 
+	ret = ads1256_wake(st);
+	if (ret)
+		return ret;
 	ret = ads1256_write_reg(st, ADS1256_REG_STATUS, status);
 	if (ret)
 		return ret;
@@ -420,18 +440,19 @@ static int ads1256_single_conversion(struct ads1256_state *st, u8 mux, s32 *val)
 
 	ret = ads1256_halt(st, mux);
 	if (ret)
-		return ret;
+		goto standby;
 
 	reinit_completion(&st->drdy);
 	ret = ads1256_cmd(st, ADS1256_CMD_WAKEUP, 0);
 	if (ret)
-		return ret;
+		goto standby;
 
 	ret = ads1256_wait_drdy(st, ads1256_settle_timeout(st));
 	if (!ret)
 		ret = ads1256_read_data(st, val);
 
-	ret2 = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+standby:
+	ret2 = ads1256_standby(st);
 	return ret ?: ret2;
 }
 
@@ -471,6 +492,11 @@ static irqreturn_t ads1256_trigger_handler(int irq, void *p)
 		 * next DRDY, and a read that overlaps the update returns
 		 * garbage. Drop the sample if there is no time left to read it,
 		 * and count DRDY edges that were never serviced.
+		 */
+		/*
+		 * Uses the IIO timestamp clock: with a *_coarse clock the
+		 * check is meaningless, and a realtime clock step shows up as
+		 * a jump in the dropped counter. Fine for a prototype.
 		 */
 		s64 now = iio_get_time_ns(indio_dev);
 
@@ -533,6 +559,16 @@ static int ads1256_buffer_postenable(struct iio_dev *indio_dev)
 		st->scan_mux[n++] = indio_dev->channels[bit].address;
 
 	mutex_lock(&st->lock);
+	if (n == 1 && st->rate_idx == 0) {
+		/*
+		 * 30 kSPS leaves ~3 us to read each sample; practically all of
+		 * them would be dropped. Needs RDATAC, not implemented yet.
+		 */
+		dev_err(&st->spi->dev,
+			"single-channel buffer at 30 kSPS is not supported\n");
+		ret = -EINVAL;
+		goto unlock;
+	}
 	st->scan_len = n;
 	st->scan_pos = 0;
 	st->last_ts = 0;
@@ -557,14 +593,13 @@ unlock:
 static int ads1256_buffer_predisable(struct iio_dev *indio_dev)
 {
 	struct ads1256_state *st = iio_priv(indio_dev);
-	int ret;
 
+	/* Stop the handler from touching the chip; postdisable parks it. */
 	mutex_lock(&st->lock);
 	WRITE_ONCE(st->capturing, false);
-	ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
 	mutex_unlock(&st->lock);
 
-	return ret;
+	return 0;
 }
 
 /*
@@ -577,7 +612,7 @@ static int ads1256_buffer_postdisable(struct iio_dev *indio_dev)
 	int ret;
 
 	mutex_lock(&st->lock);
-	ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+	ret = ads1256_standby(st);
 	mutex_unlock(&st->lock);
 
 	return ret;
@@ -750,16 +785,16 @@ static int ads1256_debugfs_reg_access(struct iio_dev *indio_dev,
 	if (!ads1256_claim_direct(indio_dev))
 		return -EBUSY;
 	mutex_lock(&st->lock);
-	if (readval) {
+	ret = ads1256_wake(st);
+	if (!ret && readval) {
 		ret = ads1256_read_reg(st, reg, &val);
 		if (!ret)
 			*readval = val;
-	} else {
+	} else if (!ret) {
 		ret = ads1256_write_reg(st, reg, writeval);
 	}
-	/* Register access wakes the ADC; keep DRDY quiet while idle. */
-	if (!ret)
-		ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+	/* Keep DRDY quiet while idle. */
+	ret = ads1256_standby(st) ?: ret;
 	mutex_unlock(&st->lock);
 	ads1256_release_direct(indio_dev);
 
@@ -947,7 +982,7 @@ static int ads1256_probe(struct spi_device *spi)
 		return dev_err_probe(dev, ret, "failed to configure\n");
 
 	/* Keep DRDY quiet until somebody asks for data. */
-	ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+	ret = ads1256_standby(st);
 	if (ret)
 		return ret;
 

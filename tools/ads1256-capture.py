@@ -99,7 +99,8 @@ def main():
             while True:
                 chunk = f.read(size * 256)
                 if not chunk:
-                    sys.exit("device went away")
+                    print("# device went away", file=sys.stderr)
+                    return
                 pending += chunk
                 while len(pending) >= size:
                     rec = struct.unpack(fmt, pending[:size])
@@ -115,7 +116,10 @@ def main():
     except (StopIteration, KeyboardInterrupt):
         pass
     finally:
-        write(os.path.join(buf, "enable"), 0)
+        try:
+            write(os.path.join(buf, "enable"), 0)
+        except OSError:
+            pass
     print(f"# {got} scans", file=sys.stderr)
 
 
