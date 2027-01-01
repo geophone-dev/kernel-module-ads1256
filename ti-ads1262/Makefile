@@ -19,6 +19,8 @@ DTBO := ads1263-waveshare.dtbo
 
 all: modules $(DTBO)
 
+dtbo: $(DTBO)
+
 modules:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
@@ -39,4 +41,4 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 	rm -f $(DTBO)
 
-.PHONY: all modules modules_install install clean
+.PHONY: all dtbo modules modules_install install clean

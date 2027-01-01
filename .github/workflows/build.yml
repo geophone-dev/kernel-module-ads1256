@@ -64,7 +64,7 @@ jobs:
         run: |
           make dtbo
           L="$RUNNER_TEMP/linux"
-          make -C "$L" -s broadcom/bcm2711-rpi-4-b.dtb scripts/dtc/fdtoverlay
+          make -C "$L" -s broadcom/bcm2711-rpi-4-b.dtb scripts_dtc
           # The kernel's fdtoverlay: the libfdt of Ubuntu's dtc 1.7.0 rejects the ADS1263
           # overlay with FDT_ERR_NOTFOUND although it is valid.
           base="$L/arch/arm64/boot/dts/broadcom/bcm2711-rpi-4-b.dtb"

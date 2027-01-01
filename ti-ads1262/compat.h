@@ -32,12 +32,16 @@
 #define ADS1262_SCAN_FORMAT		format
 #endif
 
-/* 7.5: scoped direct-mode claim. */
+/*
+ * 7.5: scoped direct-mode claim. From 6.15 the un-annotated __ variants are
+ * used: iio_device_claim_direct() carries sparse __acquire/__release markers,
+ * and sparse cannot follow a release done by the CLASS() cleanup.
+ */
 #ifndef IIO_DEV_ACQUIRE_DIRECT_MODE
 static inline struct iio_dev *ads1262_compat_claim(struct iio_dev *indio_dev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-	return iio_device_claim_direct(indio_dev) ? indio_dev : NULL;
+	return __iio_device_claim_direct(indio_dev) ? indio_dev : NULL;
 #else
 	return iio_device_claim_direct_mode(indio_dev) ? NULL : indio_dev;
 #endif
@@ -46,7 +50,7 @@ static inline struct iio_dev *ads1262_compat_claim(struct iio_dev *indio_dev)
 static inline void ads1262_compat_release(struct iio_dev *indio_dev)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-	iio_device_release_direct(indio_dev);
+	__iio_device_release_direct(indio_dev);
 #else
 	iio_device_release_direct_mode(indio_dev);
 #endif

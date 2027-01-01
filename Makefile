@@ -29,7 +29,7 @@ ads1256/ads1256-waveshare.dtbo: ads1256/ads1256-waveshare-overlay.dts
 	$(MAKE) -C ads1256 dtbo
 
 ti-ads1262/ads1263-waveshare.dtbo: ti-ads1262/ads1263-waveshare-overlay.dts
-	$(MAKE) -C ti-ads1262 ads1263-waveshare.dtbo
+	$(MAKE) -C ti-ads1262 dtbo
 
 install: modules_install dtbo
 	@test -n "$(OVERLAY_DIR)" || { echo "no overlay directory, set OVERLAY_DIR"; exit 1; }
