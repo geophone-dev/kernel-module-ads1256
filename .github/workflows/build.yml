@@ -2,15 +2,27 @@ name: build
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  module:
+  modules:
+    # Every driver against the Raspberry Pi kernels it is meant for, and against mainline
+    # (where ti-ads1262/compat.h must do nothing).
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        branch: [rpi-6.12.y, rpi-6.18.y]
+        include:
+          - {name: rpi-6.12, repo: raspberrypi/linux, branch: rpi-6.12.y, defconfig: bcm2711_defconfig}
+          - {name: rpi-6.18, repo: raspberrypi/linux, branch: rpi-6.18.y, defconfig: bcm2711_defconfig}
+          - {name: mainline, repo: torvalds/linux, branch: master, defconfig: defconfig}
+    name: modules (${{ matrix.name }})
+    # mainline master moves under us; a red leg there is a warning, not a blocker
+    continue-on-error: ${{ matrix.name == 'mainline' }}
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
@@ -19,28 +31,44 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev device-tree-compiler sparse
-      - name: Prepare Raspberry Pi kernel ${{ matrix.branch }}
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev device-tree-compiler sparse
+      - name: Prepare the kernel tree
         run: |
-          git clone --depth 1 -b ${{ matrix.branch }} https://github.com/raspberrypi/linux linux
-          cd linux
-          make bcm2711_defconfig
-          ./scripts/config -m CONFIG_IIO -e CONFIG_IIO_BUFFER -m CONFIG_IIO_TRIGGERED_BUFFER -e CONFIG_IIO_TRIGGER
-          make olddefconfig
-          make -j"$(nproc)" modules_prepare
-      - name: Build module (W=1, sparse)
-        # Without a full kernel build there is no Module.symvers, so modpost
-        # can only warn about the kernel symbols the module uses.
+          git clone --depth 1 -b ${{ matrix.branch }} https://github.com/${{ matrix.repo }}.git "$RUNNER_TEMP/linux"
+          cd "$RUNNER_TEMP/linux"
+          make -s ${{ matrix.defconfig }}
+          ./scripts/config -m IIO -e IIO_BUFFER -e IIO_TRIGGER -m IIO_TRIGGERED_BUFFER -m REGMAP_SPI -e SPI
+          make -s olddefconfig
+          make -s -j"$(nproc)" modules_prepare
+          head -5 Makefile
+      - name: Build all modules (W=1, sparse, warnings are errors)
+        # Without a full kernel build there is no Module.symvers, so modpost can only
+        # warn about the kernel symbols the modules use.
         shell: bash
         run: |
           set -o pipefail
-          make KERNEL_SRC="$PWD/linux" W=1 C=1 KBUILD_MODPOST_WARN=1 2>&1 | tee build.log
-          test -f ads1256.ko
+          make KDIR="$RUNNER_TEMP/linux" W=1 C=1 KCFLAGS=-Werror KBUILD_MODPOST_WARN=1 2>&1 | tee build.log
+          test -f ads1256/ads1256.ko
+          test -f ti-ads1262/ti-ads1262.ko
           ! grep -E '(warning|error):' build.log
-      - name: Build overlay and apply it to the Pi 4 device tree
+      - name: Difference of ti-ads1262 to the mainline driver (informational)
+        if: matrix.name == 'mainline'
+        run: |
+          # Our copy is upstream plus hunks marked BACKPORT or GEOPHONE; show the rest of
+          # the difference so that a newer upstream driver is noticed.
+          diff -u "$RUNNER_TEMP/linux/drivers/iio/adc/ti-ads1262.c" ti-ads1262/ti-ads1262.c > upstream.diff || true
+          git hash-object "$RUNNER_TEMP/linux/drivers/iio/adc/ti-ads1262.c"
+          grep -c '^[-+][^-+]' upstream.diff || true
+      - name: Build the overlays and apply them to the Pi 4 device tree
+        if: matrix.name != 'mainline'
         run: |
           make dtbo
-          make -C linux broadcom/bcm2711-rpi-4-b.dtb
-          fdtoverlay -i linux/arch/arm64/boot/dts/broadcom/bcm2711-rpi-4-b.dtb \
-            -o merged.dtb overlays/ads1256-waveshare.dtbo
-          fdtget merged.dtb /soc/spi@7e204000/adc@0 compatible | grep -q ti,ads1256
+          L="$RUNNER_TEMP/linux"
+          make -C "$L" -s broadcom/bcm2711-rpi-4-b.dtb scripts_dtc
+          # The kernel's fdtoverlay: the libfdt of Ubuntu's dtc 1.7.0 rejects the ADS1263
+          # overlay with FDT_ERR_NOTFOUND although it is valid.
+          base="$L/arch/arm64/boot/dts/broadcom/bcm2711-rpi-4-b.dtb"
+          "$L/scripts/dtc/fdtoverlay" -i "$base" -o ads1256.dtb ads1256/ads1256-waveshare.dtbo
+          fdtget ads1256.dtb /soc/spi@7e204000/adc@0 compatible | grep -q ti,ads1256
+          "$L/scripts/dtc/fdtoverlay" -i "$base" -o ads1263.dtb ti-ads1262/ads1263-waveshare.dtbo
+          fdtget ads1263.dtb /soc/spi@7e204000/adc@0 compatible | grep -q ti,ads1263

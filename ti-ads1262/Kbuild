@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+obj-m += ti-ads1262.o
+# Backport shims for Raspberry Pi kernels 6.12 and 6.18, see compat.h.
+ccflags-y += -include $(src)/compat.h

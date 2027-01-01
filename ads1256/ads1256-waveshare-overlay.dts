@@ -9,7 +9,7 @@
  *
  * The native CE0/CE1 pins (GPIO8/GPIO7) are released.
  *
- * Build:  dtc -@ -I dts -O dtb -o ads1256-waveshare.dtbo ads1256-waveshare.dts
+ * Build:  dtc -@ -I dts -O dtb -o ads1256-waveshare.dtbo ads1256-waveshare-overlay.dts
  * Use:    dtoverlay=ads1256-waveshare          in config.txt
  * Params: speed=<Hz>       SPI clock, max 1920000 (fCLKIN / 4)
  *         drdy_pin=<gpio>  DRDY line (default 17)

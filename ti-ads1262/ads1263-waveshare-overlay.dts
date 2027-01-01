@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Waveshare High-Precision AD HAT (one ADS1263) on SPI0 of a Raspberry Pi, for the
+ * ti-ads1262 IIO driver.
+ *
+ * Wiring (Waveshare): DRDY GPIO17, RESET GPIO18 (active low), CS GPIO22, SPI0 mode 1.
+ * START is not wired, the driver starts conversions with commands. GPIO8 (CE0) stays
+ * free for the GNSS PPS input.
+ *
+ * Channels are the three geophone pairs of the Geophone pin-out: Z = AIN0-AIN1,
+ * N = AIN2-AIN3, E = AIN4-AIN5, internal 2.5 V reference. VBIAS (AVDD/2 on AINCOM) is
+ * switched on for the floating geophone coils; remove the COM-GND jumper on the HAT.
+ *
+ * config.txt:   dtparam=spi=on
+ *               dtoverlay=ads1263-waveshare
+ * Parameters:   speed (SPI clock, Hz, default 4000000), drdy_pin, reset_pin, cs_pin
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	/* Chip select on GPIO22 instead of CE0 (GPIO8). */
+	fragment@0 {
+		target = <&spi0_cs_pins>;
+		frag_cs_pins: __overlay__ {
+			brcm,pins = <22>;
+		};
+	};
+
+	/* spidev would claim the same chip select; the second one is unused. */
+	fragment@1 {
+		target = <&spidev0>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@2 {
+		target = <&spidev1>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	/* DRDY as input with pull-up, RESET as output. */
+	fragment@3 {
+		target = <&gpio>;
+		__overlay__ {
+			ads1263_pins: ads1263_pins {
+				brcm,pins = <17 18>;
+				brcm,function = <0 1>;	/* in, out */
+				brcm,pull = <2 0>;	/* up, none */
+			};
+		};
+	};
+
+	/* The HAT powers AVDD from the Pi's 5 V and DVDD from its 3.3 V. */
+	fragment@4 {
+		target-path = "/";
+		__overlay__ {
+			ads1263_avdd: ads1263-avdd {
+				compatible = "regulator-fixed";
+				regulator-name = "ads1263-avdd";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5000000>;
+				regulator-always-on;
+			};
+
+			ads1263_dvdd: ads1263-dvdd {
+				compatible = "regulator-fixed";
+				regulator-name = "ads1263-dvdd";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+			};
+		};
+	};
+
+	fragment@5 {
+		target = <&spi0>;
+		frag_spi0: __overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			cs-gpios = <&gpio 22 GPIO_ACTIVE_LOW>;
+			status = "okay";
+
+			ads1263: adc@0 {
+				compatible = "ti,ads1263", "ti,ads1262";
+				reg = <0>;
+				spi-max-frequency = <4000000>;
+				spi-cpha;
+				pinctrl-names = "default";
+				pinctrl-0 = <&ads1263_pins>;
+				interrupt-parent = <&gpio>;
+				interrupts = <17 IRQ_TYPE_EDGE_FALLING>;
+				interrupt-names = "drdy";
+				reset-gpios = <&gpio 18 GPIO_ACTIVE_LOW>;
+				avdd-supply = <&ads1263_avdd>;
+				dvdd-supply = <&ads1263_dvdd>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#io-channel-cells = <3>;
+
+				regulators {
+					vbias {
+						regulator-name = "ads1263-vbias";
+						regulator-always-on;
+					};
+				};
+
+				channel@0 {
+					reg = <0>;
+					diff-channels = <0 1>;
+					label = "Z";
+				};
+
+				channel@1 {
+					reg = <1>;
+					diff-channels = <2 3>;
+					label = "N";
+				};
+
+				channel@2 {
+					reg = <2>;
+					diff-channels = <4 5>;
+					label = "E";
+				};
+			};
+		};
+	};
+
+	__overrides__ {
+		speed = <&ads1263>, "spi-max-frequency:0";
+		drdy_pin = <&ads1263>, "interrupts:0",
+			   <&ads1263_pins>, "brcm,pins:0";
+		reset_pin = <&ads1263>, "reset-gpios:4",
+			    <&ads1263_pins>, "brcm,pins:4";
+		cs_pin = <&frag_cs_pins>, "brcm,pins:0",
+			 <&frag_spi0>, "cs-gpios:4";
+	};
+};
