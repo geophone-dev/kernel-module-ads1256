@@ -97,7 +97,10 @@ def main():
             pending = b""
             first_ts = None
             while True:
-                pending += f.read(size * 256)
+                chunk = f.read(size * 256)
+                if not chunk:
+                    sys.exit("device went away")
+                pending += chunk
                 while len(pending) >= size:
                     rec = struct.unpack(fmt, pending[:size])
                     pending = pending[size:]

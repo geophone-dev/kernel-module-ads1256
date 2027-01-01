@@ -5,7 +5,8 @@ IIO-драйвер ядра Linux для АЦП Texas Instruments **ADS1256** и
 **Waveshare High-Precision AD/DA** на Raspberry Pi.
 
 Статус: прототип. Собирается без предупреждений (W=1, sparse) под ядра
-Raspberry Pi 6.12 и 6.18, на железе ещё не проверялся.
+Raspberry Pi 6.12 и 6.18, overlay накладывается на дерево Pi 4. На железе ещё
+не проверялся.
 
 ## Что умеет
 
@@ -29,8 +30,9 @@ Raspberry Pi 6.12 и 6.18, на железе ещё не проверялся.
   отсчёт на заданной скорости.
 - **Несколько каналов**: драйвер перебирает мультиплексор, как в разделе
   datasheet «Cycling through the inputs» (после каждого DRDY — WREG MUX, SYNC,
-  WAKEUP, RDATA). Скорость на канал заметно ниже скорости данных, см. таблицу 14
-  datasheet (например, при 30 kSPS около 4,4 kHz на канал при переключении).
+  WAKEUP, RDATA). Общая скорость переключения заметно ниже скорости данных,
+  см. таблицу 14 datasheet (при 30 kSPS около 4,4 kHz на все каналы вместе, то
+  есть примерно 1,46 kHz на канал для трёх осей, минус задержки драйвера).
   Каналы снимаются по очереди, не одновременно: для трёх осей геофона задержка
   между осями равна периоду переключения.
 
@@ -39,8 +41,15 @@ Raspberry Pi 6.12 и 6.18, на железе ещё не проверялся.
 - Частота кварца считается равной 7,68 МГц (как на всех известных платах):
   от неё зависят задержки t6/t11 и максимальная частота SPI 1,92 МГц.
 - Каждый отсчёт читается отдельной SPI-транзакцией из потока ядра. На Pi 4
-  ожидаю устойчивую работу примерно до 2–7,5 kSPS; на 15–30 kSPS возможны
-  пропуски. Пропуски видны по разрывам в метках времени.
+  ожидаю устойчивую работу в буфере примерно до 2–7,5 kSPS. Если отсчёт не
+  успевает прочитаться до следующего DRDY (чтение поверх обновления даёт мусор),
+  драйвер его отбрасывает. Отброшенные и пропущенные отсчёты одного канала
+  считаются в `/sys/kernel/debug/iio/iio:deviceN/dropped_samples` и видны по
+  разрывам в метках времени. На 30 kSPS в один канал почти все отсчёты будут
+  отброшены: для этого нужен режим RDATAC, его пока нет.
+- Вывод SYNC/PDWN на плате Waveshare драйвер не трогает (на схеме он, судя
+  по старому коду, подтянут к питанию). Если на вашей плате он идёт на GPIO
+  без подтяжки, добавьте в overlay `powerdown-gpios`.
 - Калибровочные регистры OFC/FSC, цифровые GPIO и системная калибровка не
   выведены в sysfs (доступны через debugfs).
 
@@ -49,13 +58,16 @@ Raspberry Pi 6.12 и 6.18, на железе ещё не проверялся.
 На самом Raspberry Pi (Raspberry Pi OS, нужны заголовки ядра):
 
 ```sh
-sudo apt install linux-headers-rpi-v8 device-tree-compiler   # Pi 4/5, 64 бит
+sudo apt install linux-headers-rpi-v8 device-tree-compiler   # Pi 4, 64 бит (Pi 5: linux-headers-rpi-2712)
 make
 make dtbo
 ```
 
-Кросс-сборка (ARCH/CROSS_COMPILE как для ядра, дерево ядра подготовлено
-`make modules_prepare`):
+Кросс-сборка (ARCH/CROSS_COMPILE как для ядра). Нужно полностью собранное
+дерево того же ядра, что стоит на Pi, или хотя бы его `Module.symvers`: ядра
+Pi собраны с `CONFIG_MODVERSIONS`, и модуль, собранный по дереву после одного
+`make modules_prepare`, не загрузится (CI так делает только для проверки
+компиляции):
 
 ```sh
 make KERNEL_SRC=/path/to/linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
@@ -82,7 +94,8 @@ sudo cp overlays/ads1256-waveshare.dtbo /boot/firmware/overlays/
 echo 'dtoverlay=ads1256-waveshare' | sudo tee -a /boot/firmware/config.txt
 sudo reboot
 # после перезагрузки
-sudo insmod ads1256.ko        # или modprobe ads1256 после make modules_install
+sudo make modules_install && sudo depmod -a
+sudo modprobe ads1256        # подтянет industrialio и triggered-buffer
 dmesg | grep -i ads1256
 ```
 
@@ -100,12 +113,17 @@ GPIO22/GPIO23. Программы, которые работают с АЦП н�
 ```sh
 D=$(grep -l ads1256 /sys/bus/iio/devices/iio:device*/name | xargs dirname)
 cat $D/in_voltage_scale_available $D/sampling_frequency_available
-echo 100 > $D/sampling_frequency
+echo 100 | sudo tee $D/sampling_frequency
 cat $D/in_voltage0-voltage1_raw $D/in_voltage_scale   # мВ = raw * scale
 
 # 10 секунд пары AIN0-AIN1 на 1000 SPS в CSV (только стандартная библиотека Python)
 sudo tools/ads1256-capture.py --channels voltage0-voltage1 --rate 1000 --seconds 10 > geophone.csv
 ```
+
+Выгрузка: `rmmod` скажет «in use», пока устройство привязано к драйверу
+(триггер по умолчанию держит ссылку на модуль). Сначала отвяжите его:
+`echo spi0.0 | sudo tee /sys/bus/spi/drivers/ads1256/unbind`, потом
+`sudo rmmod ads1256`.
 
 То же через утилиты ядра: `iio_generic_buffer -n ads1256 -t ads1256-dev0 -c 100 -a`.
 

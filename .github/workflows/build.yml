@@ -31,9 +31,16 @@ jobs:
       - name: Build module (W=1, sparse)
         # Without a full kernel build there is no Module.symvers, so modpost
         # can only warn about the kernel symbols the module uses.
+        shell: bash
         run: |
+          set -o pipefail
           make KERNEL_SRC="$PWD/linux" W=1 C=1 KBUILD_MODPOST_WARN=1 2>&1 | tee build.log
           test -f ads1256.ko
           ! grep -E '(warning|error):' build.log
-      - name: Build overlay
-        run: make dtbo
+      - name: Build overlay and apply it to the Pi 4 device tree
+        run: |
+          make dtbo
+          make -C linux broadcom/bcm2711-rpi-4-b.dtb
+          fdtoverlay -i linux/arch/arm64/boot/dts/broadcom/bcm2711-rpi-4-b.dtb \
+            -o merged.dtb overlays/ads1256-waveshare.dtbo
+          fdtget merged.dtb /soc/spi@7e204000/adc@0 compatible | grep -q ti,ads1256

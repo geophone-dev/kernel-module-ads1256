@@ -27,6 +27,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/completion.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -93,7 +94,11 @@
 #define ADS1256_T11_SYNC_US	4
 #define ADS1256_T11_US		1
 
-#define ADS1256_RESET_US	1000
+#define ADS1256_RESET_US	5000
+#define ADS1256_PDWN_WAKE_MS	30	/* oscillator start-up after PDWN */
+
+/* Time to clock out RDATA (8 bits + t6 + 24 bits at ~1.9 MHz) plus margin. */
+#define ADS1256_RDATA_NS	30000
 #define ADS1256_CAL_TIMEOUT_MS	3000
 
 #define ADS1256_MAX_CHANNELS	12
@@ -141,6 +146,9 @@ struct ads1256_state {
 	unsigned int scan_len;
 	unsigned int scan_pos;
 	s64 scan_ts;
+	s64 last_ts;
+	s64 period_ns;
+	u32 dropped;			/* lost samples, see debugfs */
 	int scale_avail[ADS1256_NUM_PGA][2];
 
 	struct {
@@ -252,6 +260,53 @@ static int ads1256_read_data(struct ads1256_state *st, s32 *val)
 }
 
 /*
+ * Bring the ADC to a known halted state: WAKEUP, optionally WREG MUX, SYNC.
+ *
+ * The leading WAKEUP leaves standby (and is harmless when the ADC is
+ * already running). SYNC then stops the conversion and holds DRDY high, so
+ * no DRDY edge can arrive until the next WAKEUP. Callers re-arm the DRDY
+ * completion after this and only then send WAKEUP, which makes any edge
+ * seen afterwards belong to the new, fully settled conversion.
+ *
+ * Pass mux < 0 to keep the current input.
+ */
+static int ads1256_halt(struct ads1256_state *st, int mux)
+{
+	struct spi_transfer xfer[] = {
+		{
+			.tx_buf = &st->tx[0],
+			.len = 1,
+			.delay = { .value = ADS1256_T11_SYNC_US,
+				   .unit = SPI_DELAY_UNIT_USECS },
+		}, {
+			.tx_buf = &st->tx[1],
+			.len = 3,
+			.delay = { .value = ADS1256_T11_US,
+				   .unit = SPI_DELAY_UNIT_USECS },
+		}, {
+			.tx_buf = &st->tx[4],
+			.len = 1,
+			.delay = { .value = ADS1256_T11_SYNC_US,
+				   .unit = SPI_DELAY_UNIT_USECS },
+		},
+	};
+	unsigned int n = ARRAY_SIZE(xfer);
+
+	st->tx[0] = ADS1256_CMD_WAKEUP;
+	st->tx[1] = ADS1256_CMD_WREG | ADS1256_REG_MUX;
+	st->tx[2] = 0;
+	st->tx[3] = mux;
+	st->tx[4] = ADS1256_CMD_SYNC;
+
+	if (mux < 0) {
+		xfer[1] = xfer[2];	/* skip WREG MUX */
+		n = 2;
+	}
+
+	return spi_sync_transfer(st->spi, xfer, n);
+}
+
+/*
  * Select an input and restart the digital filter: WREG MUX, SYNC, WAKEUP.
  * The conversion for the new input is ready at the next falling DRDY edge.
  */
@@ -318,9 +373,14 @@ static int ads1256_self_calibrate(struct ads1256_state *st)
 	};
 	int ret;
 
+	ret = ads1256_halt(st, -1);
+	if (ret)
+		return ret;
+
 	/*
-	 * WAKEUP and SELFCAL go out back to back, well within one conversion
-	 * period, so the only DRDY edge we see marks the end of calibration.
+	 * Conversions are stopped now. WAKEUP and SELFCAL go out back to back,
+	 * far quicker than the first conversion after WAKEUP (>= 0.2 ms), so
+	 * the only DRDY edge we see marks the end of calibration.
 	 */
 	reinit_completion(&st->drdy);
 	st->tx[0] = ADS1256_CMD_WAKEUP;
@@ -358,8 +418,12 @@ static int ads1256_single_conversion(struct ads1256_state *st, u8 mux, s32 *val)
 {
 	int ret, ret2;
 
+	ret = ads1256_halt(st, mux);
+	if (ret)
+		return ret;
+
 	reinit_completion(&st->drdy);
-	ret = ads1256_select_and_sync(st, mux);
+	ret = ads1256_cmd(st, ADS1256_CMD_WAKEUP, 0);
 	if (ret)
 		return ret;
 
@@ -389,11 +453,39 @@ static irqreturn_t ads1256_trigger_handler(int irq, void *p)
 	struct iio_poll_func *pf = p;
 	struct iio_dev *indio_dev = pf->indio_dev;
 	struct ads1256_state *st = iio_priv(indio_dev);
-	unsigned int pos = st->scan_pos;
+	unsigned int pos;
 	s32 val;
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&st->lock);
+
+	/* A poll queued before predisable may still run afterwards. */
+	if (!st->capturing)
+		goto out;
+
+	pos = st->scan_pos;
+
+	if (st->scan_len == 1) {
+		/*
+		 * Continuous conversion: the output register is updated at the
+		 * next DRDY, and a read that overlaps the update returns
+		 * garbage. Drop the sample if there is no time left to read it,
+		 * and count DRDY edges that were never serviced.
+		 */
+		s64 now = iio_get_time_ns(indio_dev);
+
+		if (st->last_ts &&
+		    pf->timestamp - st->last_ts > st->period_ns * 3 / 2)
+			st->dropped += div64_s64(pf->timestamp - st->last_ts +
+						 st->period_ns / 2,
+						 st->period_ns) - 1;
+		st->last_ts = pf->timestamp;
+
+		if (now - pf->timestamp + ADS1256_RDATA_NS > st->period_ns) {
+			st->dropped++;
+			goto out;
+		}
+	}
 
 	/* The result that is ready now belongs to scan_mux[pos]. */
 	if (pos == 0)
@@ -443,10 +535,20 @@ static int ads1256_buffer_postenable(struct iio_dev *indio_dev)
 	mutex_lock(&st->lock);
 	st->scan_len = n;
 	st->scan_pos = 0;
+	st->last_ts = 0;
+	st->period_ns = div_u64(1000000000000ULL,
+				ads1256_rates[st->rate_idx].mhz);
+
+	ret = ads1256_halt(st, st->scan_mux[0]);
+	if (ret)
+		goto unlock;
+
+	/* No DRDY edge can come before the WAKEUP below. */
 	WRITE_ONCE(st->capturing, true);
-	ret = ads1256_select_and_sync(st, st->scan_mux[0]);
+	ret = ads1256_cmd(st, ADS1256_CMD_WAKEUP, 0);
 	if (ret)
 		WRITE_ONCE(st->capturing, false);
+unlock:
 	mutex_unlock(&st->lock);
 
 	return ret;
@@ -465,9 +567,26 @@ static int ads1256_buffer_predisable(struct iio_dev *indio_dev)
 	return ret;
 }
 
+/*
+ * The poll function is detached only after predisable, so a handler that
+ * was already queued may have woken the ADC again. Put it back to standby.
+ */
+static int ads1256_buffer_postdisable(struct iio_dev *indio_dev)
+{
+	struct ads1256_state *st = iio_priv(indio_dev);
+	int ret;
+
+	mutex_lock(&st->lock);
+	ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
+	mutex_unlock(&st->lock);
+
+	return ret;
+}
+
 static const struct iio_buffer_setup_ops ads1256_buffer_ops = {
 	.postenable = ads1256_buffer_postenable,
 	.predisable = ads1256_buffer_predisable,
+	.postdisable = ads1256_buffer_postdisable,
 };
 
 static const struct iio_trigger_ops ads1256_trigger_ops = {
@@ -561,8 +680,11 @@ static int ads1256_write_raw(struct iio_dev *indio_dev,
 		if (!ret)
 			ret = ads1256_self_calibrate(st);
 		if (ret) {
+			/* Best effort: put the chip back to the old settings. */
 			st->rate_idx = old_idx;
 			st->pga = old_pga;
+			if (!ads1256_write_config(st))
+				ads1256_self_calibrate(st);
 		}
 	}
 
@@ -625,6 +747,8 @@ static int ads1256_debugfs_reg_access(struct iio_dev *indio_dev,
 	if (reg > 0x0a)
 		return -EINVAL;
 
+	if (!ads1256_claim_direct(indio_dev))
+		return -EBUSY;
 	mutex_lock(&st->lock);
 	if (readval) {
 		ret = ads1256_read_reg(st, reg, &val);
@@ -633,7 +757,11 @@ static int ads1256_debugfs_reg_access(struct iio_dev *indio_dev,
 	} else {
 		ret = ads1256_write_reg(st, reg, writeval);
 	}
+	/* Register access wakes the ADC; keep DRDY quiet while idle. */
+	if (!ret)
+		ret = ads1256_cmd(st, ADS1256_CMD_STANDBY, ADS1256_T11_US);
 	mutex_unlock(&st->lock);
+	ads1256_release_direct(indio_dev);
 
 	return ret;
 }
@@ -786,6 +914,9 @@ static int ads1256_probe(struct spi_device *spi)
 		return dev_err_probe(dev, PTR_ERR(st->pdwn_gpio),
 				     "failed to get powerdown gpio\n");
 
+	if (st->pdwn_gpio)
+		msleep(ADS1256_PDWN_WAKE_MS);
+
 	st->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(st->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(st->reset_gpio),
@@ -803,6 +934,10 @@ static int ads1256_probe(struct spi_device *spi)
 	ret = ads1256_read_reg(st, ADS1256_REG_STATUS, &status);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read STATUS\n");
+	if (status == 0x00 || status == 0xff)
+		return dev_err_probe(dev, -ENODEV,
+				     "no ADC answers (STATUS 0x%02x), check CS and wiring\n",
+				     status);
 	if (FIELD_GET(ADS1256_STATUS_ID, status) != ADS1256_ID)
 		dev_warn(dev, "unexpected chip id %lu (STATUS 0x%02x)\n",
 			 FIELD_GET(ADS1256_STATUS_ID, status), status);
@@ -832,7 +967,6 @@ static int ads1256_probe(struct spi_device *spi)
 	ret = devm_iio_trigger_register(dev, st->trig);
 	if (ret)
 		return ret;
-	indio_dev->trig = iio_trigger_get(st->trig);
 
 	/* Trigger type (falling edge) comes from the device tree. */
 	ret = devm_request_irq(dev, spi->irq, ads1256_drdy_irq, 0,
@@ -851,7 +985,19 @@ static int ads1256_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
-	return devm_iio_device_register(dev, indio_dev);
+	/*
+	 * Default trigger. Taken only now: the reference is dropped by the IIO
+	 * core only once the triggered buffer mode is set up.
+	 */
+	indio_dev->trig = iio_trigger_get(st->trig);
+
+	ret = devm_iio_device_register(dev, indio_dev);
+	if (ret)
+		return ret;
+
+	debugfs_create_u32("dropped_samples", 0444,
+			   iio_get_debugfs_dentry(indio_dev), &st->dropped);
+	return 0;
 }
 
 static const struct of_device_id ads1256_of_match[] = {
